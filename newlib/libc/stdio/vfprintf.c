@@ -365,7 +365,7 @@ get_arg (struct _reent *data, int n, char *fmt,
  * Flags used during conversion.
  */
 #define	ALT		0x001		/* alternate form */
-#define	HEXPREFIX	0x002		/* add 0x or 0X prefix */
+#define	OXPREFIX	0x002		/* add 0x/X prefix */
 #define	LADJUST		0x004		/* left adjustment */
 #define	LONGDBL		0x008		/* long double */
 #define	LONGINT		0x010		/* long integer */
@@ -452,9 +452,9 @@ _VFPRINTF_R (struct _reent *data,
 	int nseps;		/* number of group separators with ' */
 	int nrepeats;		/* number of repeats of the last group */
 #endif
-	u_quad_t _uquad;	/* integer arguments %[diouxX] */
-	enum { OCT, DEC, HEX } base;/* base for [diouxX] conversion */
-	int dprec;		/* a copy of prec if [diouxX], 0 otherwise */
+	u_quad_t _uquad;	/* integer arguments %[bdiouxX] */
+	enum { BIN, OCT, DEC, HEX } base;/* base for [bdiouxX] conversion */
+	int dprec;		/* a copy of prec if [bdiouxX], 0 otherwise */
 	int realsz;		/* field size expanded by dprec */
 	int size;		/* size of converted field or string */
 	char *xdigs = NULL;	/* digits for [xX] conversion */
@@ -464,8 +464,8 @@ _VFPRINTF_R (struct _reent *data,
 	struct __siov iov[NIOV];/* ... and individual io vectors */
 	register struct __siov *iovp;/* for PRINT macro */
 #endif
-	char buf[BUF];		/* space for %c, %S, %[diouxX], %[aA] */
-	char ox[2];		/* space for 0x hex-prefix */
+	char buf[BUF];		/* space for %c, %S, %[bdiouxX], %[aA] */
+	char ox[2];		/* space for 0x/X prefix */
 #ifdef _MB_CAPABLE
 	wchar_t wc;
 	mbstate_t state;        /* mbtowc calls from library must not change state */
@@ -919,6 +919,11 @@ reswitch:	switch (ch) {
 		       have ptrdiff_t as wide as long long.  */
 		    flags |= QUADINT;
 		  goto rflag;
+		case 'B':
+		case 'b':
+			_uquad = UARG ();
+			base = BIN;
+			goto bin;
 		case 'C':
 #endif /* _WANT_IO_C99_FORMATS */
 		case 'c':
@@ -1046,7 +1051,7 @@ reswitch:	switch (ch) {
 			if (ch == 'a' || ch == 'A') {
 				ox[0] = '0';
 				ox[1] = ch == 'a' ? 'x' : 'X';
-				flags |= HEXPREFIX;
+				flags |= OXPREFIX;
 				if (prec >= BUF)
 				  {
 				    if ((malloc_buf =
@@ -1184,7 +1189,7 @@ reswitch:	switch (ch) {
 			_uquad = (uintptr_t) GET_ARG (N, ap, void_ptr_t);
 			base = HEX;
 			xdigs = "0123456789abcdef";
-			flags |= HEXPREFIX;
+			flags |= OXPREFIX;
 			ox[0] = '0';
 			ox[1] = ch = 'x';
 			goto nosign;
@@ -1302,10 +1307,10 @@ string:
 hex:			_uquad = UARG ();
 			base = HEX;
 			/* leading 0x/X only if non-zero */
-			if (flags & ALT && _uquad != 0) {
+bin:		if (flags & ALT && _uquad != 0) {
 				ox[0] = '0';
 				ox[1] = ch;
-				flags |= HEXPREFIX;
+				flags |= OXPREFIX;
 			}
 
 #ifdef _WANT_IO_C99_FORMATS
@@ -1334,6 +1339,13 @@ number:			if ((dprec = prec) >= 0)
 				 * a variable; hence this switch.
 				 */
 				switch (base) {
+				case BIN:
+					do {
+						*--cp = to_char (_uquad & 1);
+						_uquad >>= 1;
+					} while (_uquad);
+					break;
+
 				case OCT:
 					do {
 						*--cp = to_char (_uquad & 7);
@@ -1425,7 +1437,7 @@ number:			if ((dprec = prec) >= 0)
 		 * first be prefixed by any sign or other prefix; otherwise,
 		 * it should be blank padded before the prefix is emitted.
 		 * After any left-hand padding and prefixing, emit zeroes
-		 * required by a decimal [diouxX] precision, then print the
+		 * required by a decimal [bdiouxX] precision, then print the
 		 * string proper, then emit zeroes required by any leftover
 		 * floating precision; finally, if LADJUST, pad with blanks.
 		 * If flags&FPT, ch must be in [aAeEfg].
@@ -1436,7 +1448,7 @@ number:			if ((dprec = prec) >= 0)
 		realsz = dprec > size ? dprec : size;
 		if (sign)
 			realsz++;
-		if (flags & HEXPREFIX)
+		if (flags & OXPREFIX)
 			realsz+= 2;
 
 		/* right-adjusting blank padding */
@@ -1446,7 +1458,7 @@ number:			if ((dprec = prec) >= 0)
 		/* prefix */
 		if (sign)
 			PRINT (&sign, 1);
-		if (flags & HEXPREFIX)
+		if (flags & OXPREFIX)
 			PRINT (ox, 2);
 
 		/* right-adjusting zero padding */
