@@ -329,6 +329,7 @@
 #define __IEEE_LITTLE_ENDIAN
 #endif
 #endif
+#define __OBSOLETE_MATH_DEFAULT 0
 #endif
 
 #ifdef __xstormy16__
