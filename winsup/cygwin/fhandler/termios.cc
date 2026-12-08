@@ -334,23 +334,22 @@ fhandler_termios::process_sigs (char c, tty* ttyp, fhandler_termios *fh)
   bool with_debugger = false; /* GDB is debugging cygwin app. */
   bool with_debugger_nat = false; /* GDB is debugging non-cygwin app. */
 
+  /* Enumerating the processes below is costly, so only do it for the
+     characters handled there; keep this check in line with them.  VEOF
+     is included because line_edit() needs not_signalled_with_nat_reader
+     to decide how to treat it. */
+  if (c != '\003' && !CCEQ (ti.c_cc[VINTR], c)
+      && !CCEQ (ti.c_cc[VQUIT], c) && !CCEQ (ti.c_cc[VSUSP], c)
+      && !CCEQ (ti.c_cc[VEOF], c))
+    return not_signalled;
+
   winpids pids ((DWORD) 0);
   for (unsigned i = 0; i < pids.npids; i++)
     {
       _pinfo *p = pids[i];
-      /* PID_NOTCYGWIN: check this for non-cygwin process.
-	 exec_dwProcessId == dwProcessId:
-		     check this for GDB with non-cygwin inferior in pty
-		     without pcon enabled. In this case, the inferior is not
-		     cygwin process list. This condition is set true as
-		     a marker for GDB with non-cygwin inferior in pty code.
-	 !PID_CYGPARENT: check this for GDB with cygwin inferior or
-			 cygwin apps started from non-cygwin shell. */
-      if (c == '\003' && p && p->ctty == ttyp->ntty && p->pgid == pgid
-	  && ((p->process_state & PID_NOTCYGWIN)
-	      || ((p->exec_dwProcessId == p->dwProcessId)
-		  && ttyp->pty_input_state_eq (tty::to_nat))
-	      || !(p->process_state & PID_CYGPARENT)))
+      if (c == '\003' && p && p->ctty == ttyp->ntty
+	  && (p->is_foreground_special_process (pgid)
+	      || p->is_gdb_with_foreground_non_cygwin_inferior (pgid)))
 	{
 	  /* Ctrl-C event will be sent only to the processes attaching
 	     to the same console. Therefore, attach to the console to
@@ -363,7 +362,10 @@ fhandler_termios::process_sigs (char c, tty* ttyp, fhandler_termios *fh)
 	      fhandler_pty_common::attach_console_temporarily (p->dwProcessId);
 	  if (fh && p == myself && being_debugged ())
 	    { /* Avoid deadlock in gdb on console. */
-	      fh->tcflush(TCIFLUSH);
+	      if (fh->is_console ())
+		fh->discard_key_events (0 /* to current position */);
+	      else
+		fh->tcflush(TCIFLUSH);
 	      fh->release_input_mutex_if_necessary ();
 	    }
 	  /* CTRL_C_EVENT does not work for the process started with
@@ -372,7 +374,7 @@ fhandler_termios::process_sigs (char c, tty* ttyp, fhandler_termios *fh)
 	  if (p->process_state & PID_NEW_PG)
 	    GenerateConsoleCtrlEvent (CTRL_BREAK_EVENT, p->dwProcessId);
 	  else if ((!fh || fh->need_send_ctrl_c_event ()
-		    || p->exec_dwProcessId == p->dwProcessId)
+		    || p->is_gdb_with_foreground_non_cygwin_inferior (pgid))
 		   && !ctrl_c_event_sent)
 	    {
 	      GenerateConsoleCtrlEvent (CTRL_C_EVENT, 0);
@@ -390,24 +392,23 @@ fhandler_termios::process_sigs (char c, tty* ttyp, fhandler_termios *fh)
 	    }
 	  need_discard_input = true;
 	}
-      if (p && p->ctty == ttyp->ntty && p->pgid == pgid)
+      if (p && p->ctty == ttyp->ntty)
 	{
-	  if (p->process_state & PID_NOTCYGWIN)
-	    pg_with_nat = true; /* The process group has non-cygwin process */
-	  if (!(p->process_state & PID_NOTCYGWIN))
-	    need_send_sig = true; /* Process which needs signal exists */
-	  if (!p->cygstarted)
-	    nat_shell = true; /* The shell seems to a non-cygwin shell */
-	  if (p->process_state & PID_TTYIN)
-	    cyg_reader = true; /* Theh process is reading the tty */
-	  if (!p->cygstarted && !(p->process_state & PID_NOTCYGWIN)
-	      && (p->process_state & PID_DEBUGGED))
-	    with_debugger = true; /* inferior is cygwin app */
-	  if (!(p->process_state & PID_NOTCYGWIN)
-	      && (p->exec_dwProcessId == p->dwProcessId) /* Check marker */
-	      && ttyp->pty_input_state_eq (tty::to_nat)
-	      && p->pid == pgid)
-	    with_debugger_nat = true; /* inferior is non-cygwin app */
+	  if (p->pgid == pgid)
+	    {
+	      if (p->process_state & PID_NOTCYGWIN)
+		pg_with_nat = true; /* The process group has non-cygwin app */
+	      if (!(p->process_state & PID_NOTCYGWIN))
+		need_send_sig = true; /* Process which needs signal exists */
+	      if (!p->cygstarted)
+		nat_shell = true; /* The shell seems to a non-cygwin shell */
+	      if (p->process_state & PID_TTYIN)
+		cyg_reader = true; /* Theh process is reading the tty */
+	      if (p->is_cygwin_inferior_being_debugged ())
+		with_debugger = true;
+	    }
+	  if (p->is_gdb_with_foreground_non_cygwin_inferior (pgid))
+	    with_debugger_nat = true;
 	}
     }
   if ((with_debugger || with_debugger_nat) && need_discard_input)
@@ -455,10 +456,14 @@ fhandler_termios::process_sigs (char c, tty* ttyp, fhandler_termios *fh)
 	goto not_a_sig;
 
       termios_printf ("got interrupt %d, sending signal %d", c, sig);
-      if (!(ti.c_lflag & NOFLSH) && fh)
+      if (fh)
 	{
-	  fh->eat_readahead (-1);
-	  fh->discard_input ();
+	  if (!(ti.c_lflag & NOFLSH))
+	    {
+	      fh->eat_readahead (-1);
+	      fh->discard_input ();
+	    }
+	  fh->discard_key_events (0 /* to current position */);
 	}
       if (fh)
 	fh->release_input_mutex_if_necessary ();
@@ -471,6 +476,8 @@ fhandler_termios::process_sigs (char c, tty* ttyp, fhandler_termios *fh)
 not_a_sig:
   if ((ti.c_lflag & ISIG) && need_discard_input)
     {
+      if (need_send_sig)
+	return not_signalled;
       if (!(ti.c_lflag & NOFLSH) && fh)
 	{
 	  fh->eat_readahead (-1);
@@ -536,11 +543,11 @@ fhandler_termios::line_edit (const char *rptr, size_t nread, termios& ti,
       switch (process_sigs (c, get_ttyp (), this))
 	{
 	case signalled:
+	case done_with_debugger:
 	  sawsig = true;
+	  get_ttyp ()->output_stopped &= ~BY_VSTOP;
 	  fallthrough;
 	case not_signalled_but_done:
-	case done_with_debugger:
-	  get_ttyp ()->output_stopped &= ~BY_VSTOP;
 	  continue;
 	case not_signalled_with_nat_reader:
 	  disable_eof_key = true;
@@ -781,6 +788,10 @@ fhandler_termios::spawn_worker::setup (bool iscygwin, HANDLE h_stdin,
   fhandler_pty_slave *ptys_primary = NULL;
   fhandler_console *cons_native = NULL;
 
+  /* This may resolve an app execution alias, which allocates cygheap memory.
+     Do it before child_info_spawn::worker() acquires the cygheap lock. */
+  console_app = !iscygwin && is_console_app (pc);
+
   for (int i = 0; i < 3; i ++)
     {
       const int chk_order[] = {1, 0, 2};
@@ -813,7 +824,7 @@ fhandler_termios::spawn_worker::setup (bool iscygwin, HANDLE h_stdin,
 	    ptys->setup_locale ();
 	  }
     }
-  if (!iscygwin && ptys_primary && is_console_app (pc))
+  if (ptys_primary && console_app)
     {
       if (h_stdin == ptys_primary->get_handle_nat ())
 	stdin_is_ptys = true;
@@ -832,20 +843,37 @@ void
 fhandler_termios::spawn_worker::cleanup ()
 {
   if (ptys_need_cleanup)
-    fhandler_pty_slave::cleanup_for_non_cygwin_app (&ptys_handle_set,
-						    ptys_ttyp, stdin_is_ptys);
+    {
+      fhandler_pty_slave::cleanup_for_non_cygwin_app (&ptys_handle_set,
+						      ptys_ttyp, stdin_is_ptys);
+      fhandler_pty_slave::close_handle_set (&ptys_handle_set);
+      ptys_need_cleanup = false;
+    }
   if (cons_need_cleanup)
-    fhandler_console::cleanup_for_non_cygwin_app (&cons_handle_set);
-  close_handle_set ();
+    {
+      fhandler_console::cleanup_for_non_cygwin_app (&cons_handle_set);
+      fhandler_console::close_handle_set (&cons_handle_set);
+      cons_need_cleanup = false;
+    }
+}
+
+bool
+fhandler_termios::spawn_worker::is_attaching (DWORD pid)
+{
+  return !!fhandler_termios::get_console_process_id (pid, true);
 }
 
 void
-fhandler_termios::spawn_worker::close_handle_set ()
+fhandler_termios::spawn_worker::wait_for_resume_if_necessary
+			      (PROCESS_INFORMATION &pi)
 {
-  if (ptys_need_cleanup)
-    fhandler_pty_slave::close_handle_set (&ptys_handle_set);
-  if (cons_need_cleanup)
-    fhandler_console::close_handle_set (&cons_handle_set);
+  if (is_attaching (myself->dwProcessId) && console_app)
+    {
+      DWORD t0 = GetTickCount ();
+      while (GetTickCount () - t0 < 40 && !is_attaching (pi.dwProcessId)
+	     && WaitForSingleObject (pi.hProcess, 0) == WAIT_TIMEOUT)
+	Sleep (1);
+    }
 }
 
 void
@@ -918,7 +946,10 @@ fhandler_termios::get_console_process_id (DWORD pid, bool match,
 	  }
 	else
 	  {
-	    pinfo p (cygwin_pid (list[i]));
+	    pid_t cygpid = cygwin_pid (list[i]);
+	    if (cygpid == 0)
+	      continue;
+	    pinfo p (cygpid);
 	    if (nat && !!p && !ISSTATE(p, PID_NOTCYGWIN))
 	      continue;
 	    if (!!p && p->exec_dwProcessId)

@@ -162,9 +162,9 @@ quoted (char *cmd, int winshell)
   if (!winshell)
     {
       char *p;
-      strcpy (cmd, cmd + 1);
+      memmove (cmd, cmd + 1, strlen (cmd));
       if (*(p = strchrnul (cmd, quote)))
-	strcpy (p, p + 1);
+	memmove (p, p + 1, strlen (p));
       return p;
     }
 
@@ -894,6 +894,10 @@ dll_crt0_1 (void *)
 
   uinfo_init ();	/* initialize user info */
 
+  enforce_breakaway_from_job = setup_user_rlimits (!child_proc_info);
+  if (child_proc_info)
+    child_proc_info->inherit_process_rlimits ();
+
   /* Connect to tty. */
   tty::init_session ();
 
@@ -964,7 +968,7 @@ dll_crt0_1 (void *)
   /* Disable case-insensitive globbing */
   ignore_case_with_glob = false;
 
-  cygbench (__progname);
+  cygbench (program_invocation_short_name);
 
   ld_preload ();
   /* Per POSIX set the default application locale back to "C". */
@@ -1061,6 +1065,12 @@ _dll_crt0 ()
   fesetenv (FE_DFL_ENV);
   _main_tls = &_my_tls;
   _main_tls->call ((DWORD (*) (void *, void *)) dll_crt0_1, NULL);
+#if defined(__aarch64__)
+  /* Add a compiler barrier to prevent the epilogue from appearing before
+     _main_tls->call. The epilogue optimization should not be applied after
+     the stack replacement.  */
+  __asm__ ("");
+#endif
 }
 
 void

@@ -33,6 +33,7 @@ libltp_a_SOURCES = \
 
 check_PROGRAMS = \
 	winsup.api/checksignal \
+	winsup.api/console-mode \
 	winsup.api/crlf \
 	winsup.api/devdsp \
 	winsup.api/devzero \
@@ -298,6 +299,8 @@ check_PROGRAMS = \
 	winsup.api/pthread/mutex8n \
 	winsup.api/pthread/mutex8r \
 	winsup.api/pthread/once1 \
+	winsup.api/pthread/once2 \
+	winsup.api/pthread/once3 \
 	winsup.api/pthread/priority1 \
 	winsup.api/pthread/priority2 \
 	winsup.api/pthread/rwlock1 \
@@ -328,7 +331,7 @@ LDADD_FOR_TESTDLL = $(builddir)/../cygwin/libcygwin.a -lgcc -lkernel32 -luser32
 
 # flags for test executables
 AM_CPPFLAGS = -I$(srcdir)/libltp/include
-AM_LDFLAGS = $(LDFLAGS_FOR_TESTDLL)
+AM_LDFLAGS = $(LDFLAGS_FOR_TESTDLL) -Wl,--disable-high-entropy-va
 LDADD = $(builddir)/libltp.a $(builddir)/../cygwin/binmode.o $(LDADD_FOR_TESTDLL)
 
 # additional flags for specific test executables
@@ -384,4 +387,31 @@ clean-local:
 
 if MINGW_PROGS
 SUBDIRS = mingw
+check_PROGRAMS += testinst/bin/pty-background-native
+testinst_bin_pty_background_native_SOURCES = \
+	winsup.api/pty-background-native.c
+
+testinst_bin_pty_background_native_DEPENDENCIES = \
+	$(filter-out -%,$(LDADD)) \
+	testinst/bin/pty-native-input$(EXEEXT) \
+	testinst/bin/cygwin-console-helper$(EXEEXT) \
+	testinst/usr/share/terminfo/78/xterm
+
+testinst/usr/share/terminfo/78/xterm: /usr/share/terminfo/78/xterm
+	$(MKDIR_P) $(dir $@)
+	$(INSTALL_DATA) $< $@
+
+testinst/bin/pty-native-input$(EXEEXT): mingw/pty-native-input$(EXEEXT)
+	$(INSTALL_PROGRAM) $< $@
+
+testinst/bin/cygwin-console-helper$(EXEEXT): \
+	../utils/mingw/cygwin-console-helper$(EXEEXT)
+	$(INSTALL_PROGRAM) $< $@
+
+mingw/pty-native-input$(EXEEXT): $(srcdir)/mingw/pty-native-input.c
+	$(MAKE) -C mingw pty-native-input$(EXEEXT)
+
+../utils/mingw/cygwin-console-helper$(EXEEXT): \
+	$(top_srcdir)/utils/mingw/cygwin-console-helper.cc
+	$(MAKE) -C ../utils/mingw cygwin-console-helper$(EXEEXT)
 endif

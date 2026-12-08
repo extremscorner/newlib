@@ -325,7 +325,6 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
   int c_flags;
 
   STARTUPINFOW si = {};
-  int looped = 0;
 
   fhandler_termios::spawn_worker term_spawn_worker;
 
@@ -401,7 +400,11 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
       c_flags = GetPriorityClass (GetCurrentProcess ());
       sigproc_printf ("priority class %d", c_flags);
 
-      c_flags |= CREATE_SEPARATE_WOW_VDM | CREATE_UNICODE_ENVIRONMENT;
+      /* Per MSDN, this must be specified even if lpEnvironment is set to NULL,
+	 otherwise UNICODE characters in the parent environment are not copied
+	 correctly to the child.  Omitting it may scramble %PATH% on non-English
+	 systems. */
+      c_flags |= CREATE_UNICODE_ENVIRONMENT;
 
       /* Add CREATE_DEFAULT_ERROR_MODE flag for non-Cygwin processes so they
 	 get the default error mode instead of inheriting the mode Cygwin
@@ -409,6 +412,17 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	 to work with processes launched from a Cygwin shell. */
       if (winjitdebug && !real_path.iscygexec ())
 	c_flags |= CREATE_DEFAULT_ERROR_MODE;
+
+      /* Despite all our executables having a valid manifest, "mintty" still
+	 triggers the "Program Compatibility Assistant (PCA) Service" for
+	 some reason, maybe due to some heuristics in PCA.
+	 We use job objects for rlimits extensively, so we still have to let
+	 child processes breakaway from job.  Otherwise we can't add processes
+	 running in different terminals to an already existing per-user job.
+	 The check for this situation is now done in setup_user_rlimits()
+	 called from dll_crt0_1(). */
+      if (enforce_breakaway_from_job)
+	c_flags |= CREATE_BREAKAWAY_FROM_JOB;
 
       if (mode == _P_DETACH)
 	c_flags |= DETACHED_PROCESS;
@@ -536,11 +550,21 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	SetHandleInformation (my_wr_proc_pipe, HANDLE_FLAG_INHERIT, 0);
       parent_winpid = GetCurrentProcessId ();
 
+      collect_process_rlimits ();
+
       PSECURITY_ATTRIBUTES sa = (PSECURITY_ATTRIBUTES) alloca (1024);
       if (!sec_user_nih (sa, cygheap->user.sid (),
 			 well_known_authenticated_users_sid,
 			 PROCESS_QUERY_LIMITED_INFORMATION))
 	sa = &sec_none_nih;
+
+      if (!real_path.iscygexec () && mode == _P_OVERLAY)
+	{
+	  LONG pidflags = PID_NOTCYGWIN;
+	  if (c_flags & CREATE_NEW_PROCESS_GROUP)
+	    pidflags |= PID_NEW_PG;
+	  InterlockedOr ((LONG *) &myself->process_state, pidflags);
+	}
 
       int fileno_stdin = in__stdin < 0 ? 0 : in__stdin;
       int fileno_stdout = in__stdout < 0 ? 1 : in__stdout;
@@ -568,14 +592,6 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	 FIXME: If ruid != euid and ruid != saved_uid we currently give
 	 up on ruid. The new process will have ruid == euid. */
       ::cygheap->user.deimpersonate ();
-
-      if (!real_path.iscygexec () && mode == _P_OVERLAY)
-	{
-	  LONG pidflags = PID_NOTCYGWIN;
-	  if (c_flags & CREATE_NEW_PROCESS_GROUP)
-	    pidflags |= PID_NEW_PG;
-	  InterlockedOr ((LONG *) &myself->process_state, pidflags);
-	}
 
       cygpid = (mode != _P_OVERLAY) ? create_cygwin_pid () : myself->pid;
 
@@ -638,6 +654,8 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 		  debug_printf ("Desktop: %W", si.lpDesktop);
 		}
 	    }
+
+	  c_flags |= CREATE_BREAKAWAY_FROM_JOB;
 
 	  rc = CreateProcessAsUserW (::cygheap->user.primary_token (),
 			       runpath,		/* image name w/ full path */
@@ -718,6 +736,18 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
       /* Name the handle similarly to proc_subproc. */
       ProtectHandle1 (pi.hProcess, childhProc);
 
+      /* Start the child running for non-cygwin process*/
+      if (!iscygwin () && (c_flags & CREATE_SUSPENDED))
+	{
+	  /* Inject a non-inheritable wr_proc_pipe handle into child so that we
+	     can accurately track when the child exits without keeping this
+	     process waiting around for it to exit.  */
+	  DuplicateHandle (GetCurrentProcess (), wr_proc_pipe, pi.hProcess,
+			   NULL, 0, false, DUPLICATE_SAME_ACCESS);
+	  ResumeThread (pi.hThread);
+	  term_spawn_worker.wait_for_resume_if_necessary (pi);
+	}
+
       if (mode == _P_OVERLAY)
 	{
 	  myself->dwProcessId = pi.dwProcessId;
@@ -764,16 +794,14 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	     not available. */
 	  DuplicateHandle (GetCurrentProcess (), child.shared_handle (),
 			   pi.hProcess, NULL, 0, 0, DUPLICATE_SAME_ACCESS);
+	  /* We have to create a new winpid symlink on behalf of the child
+	     process. For Cygwin processes we also have to create a reference
+	     in the child. */
+	  child.create_winpid_symlink ();
 	  if (!real_path.iscygexec ())
-	    {
-	      /* If the child process is not a Cygwin process, we have to
-		 create a new winpid symlink and induce it into the child
-		 process as well to keep it over the lifetime of the child. */
-	      child.create_winpid_symlink ();
-	      DuplicateHandle (GetCurrentProcess (),
-			       child.shared_winpid_handle (),
-			       pi.hProcess, NULL, 0, 0, DUPLICATE_SAME_ACCESS);
-	    }
+	    DuplicateHandle (GetCurrentProcess (),
+			     child.shared_winpid_handle (),
+			     pi.hProcess, NULL, 0, 0, DUPLICATE_SAME_ACCESS);
 	  child->start_time = time (NULL); /* Register child's starting time. */
 	  child->nice = myself->nice;
 	  child->sched_policy = myself->sched_policy;
@@ -791,18 +819,11 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	    }
 	}
 
-      /* Start the child running */
-      if (c_flags & CREATE_SUSPENDED)
+      /* Start the child running for cygwin process*/
+      if (iscygwin () && (c_flags & CREATE_SUSPENDED))
 	{
-	  /* Inject a non-inheritable wr_proc_pipe handle into child so that we
-	     can accurately track when the child exits without keeping this
-	     process waiting around for it to exit.  */
-	  if (!iscygwin ())
-	    DuplicateHandle (GetCurrentProcess (), wr_proc_pipe, pi.hProcess, NULL,
-			     0, false, DUPLICATE_SAME_ACCESS);
 	  ResumeThread (pi.hThread);
-	  if (iscygwin ())
-	    strace.write_childpid (pi.dwProcessId);
+	  strace.write_childpid (pi.dwProcessId);
 	}
       ForceCloseHandle (pi.hThread);
 
@@ -825,7 +846,6 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	    {
 	      if (!proc_retry (pi.hProcess))
 		{
-		  looped++;
 		  goto loop;
 		}
 	      close_all_files (true);
@@ -842,14 +862,13 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	  if (term_spawn_worker.need_cleanup ())
 	    {
 	      LONG prev_sigExeced = sigExeced;
-	      while (WaitForSingleObject (pi.hProcess, 100) == WAIT_TIMEOUT)
+	      while (cygwait (pi.hProcess, 100) != WAIT_OBJECT_0)
 		/* If child process does not exit in predetermined time
 		   period, the process does not seem to be terminated by
 		   the signal sigExeced. Therefore, clear sigExeced here. */
 		prev_sigExeced =
 		  InterlockedCompareExchange (&sigExeced, 0, prev_sigExeced);
 	      term_spawn_worker.cleanup ();
-	      term_spawn_worker.close_handle_set ();
 	    }
 	  /* Make sure that ctrl_c_handler() is not on going. Calling
 	     init_console_handler(false) locks until returning from
@@ -887,7 +906,7 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
       res = -1;
     }
   __endtry
-  term_spawn_worker.close_handle_set ();
+  term_spawn_worker.cleanup ();
   this->cleanup ();
   if (envblock)
     free (envblock);

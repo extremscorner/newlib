@@ -1,6 +1,3 @@
-LIBRARY "cygwin1.dll" BASE=0x180040000
-
-EXPORTS
 # Exported variables
 __argc DATA
 __argv DATA
@@ -147,10 +144,10 @@ __xdrrec_getrec SIGFE
 __xdrrec_setnonblock SIGFE
 __xpg_sigpause SIGFE
 __xpg_strerror_r SIGFE
-_alloca = __alloca NOSIGFE
 _dll_crt0 NOSIGFE
 _Exit SIGFE
 _exit SIGFE
+_Fork SIGFE
 _feinitialise NOSIGFE
 _fscanf_r SIGFE
 _get_osfhandle SIGFE
@@ -954,7 +951,7 @@ lseek SIGFE
 lsetxattr SIGFE
 lstat SIGFE
 lutimes SIGFE
-madvise = posix_madvise SIGFE
+madvise SIGFE
 makecontext NOSIGFE
 mallinfo SIGFE
 malloc SIGFE
@@ -1461,6 +1458,76 @@ sscanf SIGFE
 stat SIGFE
 statfs SIGFE
 statvfs SIGFE
+stdc_bit_ceil_uc NOSIGFE
+stdc_bit_ceil_ui NOSIGFE
+stdc_bit_ceil_ull NOSIGFE
+stdc_bit_ceil_ul NOSIGFE
+stdc_bit_ceil_us NOSIGFE
+stdc_bit_floor_uc NOSIGFE
+stdc_bit_floor_ui NOSIGFE
+stdc_bit_floor_ull NOSIGFE
+stdc_bit_floor_ul NOSIGFE
+stdc_bit_floor_us NOSIGFE
+stdc_bit_width_uc NOSIGFE
+stdc_bit_width_ui NOSIGFE
+stdc_bit_width_ull NOSIGFE
+stdc_bit_width_ul NOSIGFE
+stdc_bit_width_us NOSIGFE
+stdc_count_ones_uc NOSIGFE
+stdc_count_ones_ui NOSIGFE
+stdc_count_ones_ull NOSIGFE
+stdc_count_ones_ul NOSIGFE
+stdc_count_ones_us NOSIGFE
+stdc_count_zeros_uc NOSIGFE
+stdc_count_zeros_ui NOSIGFE
+stdc_count_zeros_ull NOSIGFE
+stdc_count_zeros_ul NOSIGFE
+stdc_count_zeros_us NOSIGFE
+stdc_first_leading_one_uc NOSIGFE
+stdc_first_leading_one_ui NOSIGFE
+stdc_first_leading_one_ull NOSIGFE
+stdc_first_leading_one_ul NOSIGFE
+stdc_first_leading_one_us NOSIGFE
+stdc_first_leading_zero_uc NOSIGFE
+stdc_first_leading_zero_ui NOSIGFE
+stdc_first_leading_zero_ull NOSIGFE
+stdc_first_leading_zero_ul NOSIGFE
+stdc_first_leading_zero_us NOSIGFE
+stdc_first_trailing_one_uc NOSIGFE
+stdc_first_trailing_one_ui NOSIGFE
+stdc_first_trailing_one_ull NOSIGFE
+stdc_first_trailing_one_ul NOSIGFE
+stdc_first_trailing_one_us NOSIGFE
+stdc_first_trailing_zero_uc NOSIGFE
+stdc_first_trailing_zero_ui NOSIGFE
+stdc_first_trailing_zero_ull NOSIGFE
+stdc_first_trailing_zero_ul NOSIGFE
+stdc_first_trailing_zero_us NOSIGFE
+stdc_has_single_bit_uc NOSIGFE
+stdc_has_single_bit_ui NOSIGFE
+stdc_has_single_bit_ull NOSIGFE
+stdc_has_single_bit_ul NOSIGFE
+stdc_has_single_bit_us NOSIGFE
+stdc_leading_ones_uc NOSIGFE
+stdc_leading_ones_ui NOSIGFE
+stdc_leading_ones_ull NOSIGFE
+stdc_leading_ones_ul NOSIGFE
+stdc_leading_ones_us NOSIGFE
+stdc_leading_zeros_uc NOSIGFE
+stdc_leading_zeros_ui NOSIGFE
+stdc_leading_zeros_ull NOSIGFE
+stdc_leading_zeros_ul NOSIGFE
+stdc_leading_zeros_us NOSIGFE
+stdc_trailing_ones_uc NOSIGFE
+stdc_trailing_ones_ui NOSIGFE
+stdc_trailing_ones_ull NOSIGFE
+stdc_trailing_ones_ul NOSIGFE
+stdc_trailing_ones_us NOSIGFE
+stdc_trailing_zeros_uc NOSIGFE
+stdc_trailing_zeros_ui NOSIGFE
+stdc_trailing_zeros_ull NOSIGFE
+stdc_trailing_zeros_ul NOSIGFE
+stdc_trailing_zeros_us NOSIGFE
 stime SIGFE
 stpcpy NOSIGFE
 stpncpy NOSIGFE
