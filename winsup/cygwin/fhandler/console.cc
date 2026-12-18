@@ -63,12 +63,14 @@ fhandler_console::console_state NO_COPY
 static bool NO_COPY inside_pcon_checked = false;
 static bool NO_COPY inside_pcon = false;
 static int NO_COPY parent_pty;
+static HANDLE NO_COPY parent_pty_input_mutex = NULL;
 
 bool NO_COPY fhandler_console::invisible_console;
 
 /* con_ra is shared in the same process.
    Only one console can exist in a process, therefore, static is suitable. */
 static struct fhandler_base::rabuf_t con_ra;
+static bool input_ready;
 
 /* Write pending buffer for ESC sequence handling
    in xterm compatible mode */
@@ -304,6 +306,23 @@ cons_master_thread (VOID *arg)
   return 0;
 }
 
+static inline DWORD
+strip_inrec (INPUT_RECORD *r, DWORD n)
+{
+  /* Pseudo console with OpenConsole.exe removes the events
+     whose bKeyDown is 0 as well as ones whose charcode is 0. */
+  DWORD j = 0;
+  for (DWORD i = 0; i < n; i++)
+    {
+      if (r[i].EventType != KEY_EVENT)
+	r[j++] = r[i];
+      else if (r[i].Event.KeyEvent.bKeyDown
+	       && r[i].Event.KeyEvent.uChar.UnicodeChar)
+	r[j++] = r[i];
+    }
+  return j;
+}
+
 /* Compare two INPUT_RECORD sequences */
 static inline bool
 inrec_eq (const INPUT_RECORD *a, const INPUT_RECORD *b, DWORD n)
@@ -318,9 +337,27 @@ inrec_eq (const INPUT_RECORD *a, const INPUT_RECORD *b, DWORD n)
 	     written event. Therefore they are ignored. */
 	  const KEY_EVENT_RECORD *ak = &a[i].Event.KeyEvent;
 	  const KEY_EVENT_RECORD *bk = &b[i].Event.KeyEvent;
+	  WCHAR c1 = ak->uChar.UnicodeChar;
+	  WCHAR c2 = bk->uChar.UnicodeChar;
+	  if (inside_pcon)
+	    {
+	      /* Workaround for pseudo console in Windows 11 */
+	      if (c1 == 8) /* Ctrl-H */
+		c1 = 127; /* Backspace */
+	      if (c2 == 8) /* Ctrl-H */
+		c2 = 127; /* Backspace */
+	    }
+	  /* On Windows 11, conhost normalizes wRepeatCount from 0 to 1
+	     on readback. Treat them as equivalent for comparison. */
+	  WORD r1 = ak->wRepeatCount;
+	  WORD r2 = bk->wRepeatCount;
+	  if (r1 == 0)
+	    r1 = 1;
+	  if (r2 == 0)
+	    r2 = 1;
 	  if (ak->bKeyDown != bk->bKeyDown
-	      || ak->uChar.UnicodeChar != bk->uChar.UnicodeChar
-	      || ak->wRepeatCount != bk->wRepeatCount)
+	      || c1 != c2
+	      || r1 != r2)
 	    return false;
 	}
       else if (a[i].EventType == MOUSE_EVENT)
@@ -398,9 +435,18 @@ fhandler_console::cons_master_thread (handle_set_t *p, tty *ttyp)
   while (con.owner == GetCurrentProcessId ())
     {
       DWORD total_read, n, i;
+      DWORD mode;
+      bool need_strip = false;
 
       if (con.disable_master_thread)
 	{
+	  con.master_thread_suspended = true;
+	  cygwait (40);
+	  continue;
+	}
+      if (con.need_win32_input_mode_fix)
+	{
+	  con.master_thread_suspended = false;
 	  cygwait (40);
 	  continue;
 	}
@@ -440,17 +486,36 @@ fhandler_console::cons_master_thread (handle_set_t *p, tty *ttyp)
 	}
 
       WaitForSingleObject (p->input_mutex, mutex_timeout);
-      /* Ensure accessing input recored is not disabled. */
+      /* Ensure accessing input record is not disabled. */
       if (con.disable_master_thread)
 	{
 	  ReleaseMutex (p->input_mutex);
 	  continue;
 	}
       total_read = 0;
+      if (inside_pcon && parent_pty_input_mutex)
+	WaitForSingleObject (parent_pty_input_mutex, mutex_timeout);
       switch (cygwait (p->input_handle, (DWORD) 0))
 	{
 	case WAIT_OBJECT_0:
 	  acquire_attach_mutex (mutex_timeout);
+	  /* When ENABLE_VIRTUAL_TERMINAL_INPUT is set, the key events
+	     are not preserved as is. Particularly, when OpenConsole.exe
+	     is used, the following key events are simplified so much.
+	     Writing the events:
+		 press shift key -> press 'A' key ->
+		 lease 'A' key -> release shift key
+	     results in only one key event with:
+		 uChar.UnicodeChar = 0x41,
+		 wVirtualKeyCode = 0,
+		 wVirtualScanCode = 0,
+		 dwControlKeyState = 0,
+		 bKeyDown = 1
+	     Therefore, we need fixup the input record by calling
+	     strip_inrec() if the ENABLE_VIRTUAL_TERMINAL_INPUT flag is
+	     set, so that the input records are compared as expected. */
+	  GetConsoleMode (p->input_handle, &mode);
+	  need_strip = inside_pcon && (mode & ENABLE_VIRTUAL_TERMINAL_INPUT);
 	  total_read = 0;
 	  while (cygwait (p->input_handle, (DWORD) 0) == WAIT_OBJECT_0
 		 && total_read < inrec_size)
@@ -462,6 +527,8 @@ fhandler_console::cons_master_thread (handle_set_t *p, tty *ttyp)
 	      total_read += len;
 	    }
 	  release_attach_mutex ();
+	  if (need_strip)
+	    total_read = strip_inrec (input_rec, total_read);
 	  break;
 	case WAIT_TIMEOUT:
 	  con.num_processed = 0;
@@ -471,6 +538,8 @@ fhandler_console::cons_master_thread (handle_set_t *p, tty *ttyp)
 	default: /* Error */
 	  free (input_rec);
 	  free (input_tmp);
+	  if (inside_pcon && parent_pty_input_mutex)
+	    ReleaseMutex (parent_pty_input_mutex);
 	  ReleaseMutex (p->input_mutex);
 	  return;
 	}
@@ -584,6 +653,8 @@ remove_record:
 	      acquire_attach_mutex (mutex_timeout);
 	      PeekConsoleInputW (p->input_handle, input_tmp, inrec_size, &n);
 	      release_attach_mutex ();
+	      if (need_strip)
+		n = strip_inrec (input_tmp, n);
 	      if (n < min (total_read, inrec_size))
 		break; /* Someone has read input without acquiring
 			  input_mutex. ConEmu cygwin-connector? */
@@ -602,6 +673,8 @@ remove_record:
 		  n += len;
 		}
 	      release_attach_mutex ();
+	      if (need_strip)
+		n = strip_inrec (input_tmp, n);
 	      bool fixed = false;
 	      for (DWORD ofs = n - total_read; ofs > 0; ofs--)
 		{
@@ -648,6 +721,8 @@ remove_record:
 	  while (true);
 	}
 skip_writeback:
+      if (inside_pcon && parent_pty_input_mutex)
+	ReleaseMutex (parent_pty_input_mutex);
       ReleaseMutex (p->input_mutex);
       cygwait (40);
     }
@@ -773,6 +848,8 @@ fhandler_console::setup ()
       con.num_processed = 0;
       con.curr_input_mode = tty::restore;
       con.curr_output_mode = tty::restore;
+      con.need_win32_input_mode_fix = false;
+      con.is_processed_input = false;
     }
 }
 
@@ -809,6 +886,49 @@ fhandler_console::rabuflen ()
 static DWORD prev_input_mode_backup;
 static DWORD prev_output_mode_backup;
 
+/* Even under cons_mode_mutex, only need_win32_input_mode_fix can be
+   modified by another thread. This function sets or clears the
+   ENABLE_PROCESSED_INPUT flag to reflect the current value of
+   need_win32_input_mode_fix. */
+void
+fhandler_console::fix_input_mode_if_necessary ()
+{
+  WaitForSingleObject (cons_mode_mutex, mutex_timeout);
+  if (con.curr_input_mode != tty::cygwin)
+    {
+      ReleaseMutex (cons_mode_mutex);
+      return;
+    }
+  bool need_processed_input =
+    con.master_thread_suspended || con.disable_master_thread
+    || con.need_win32_input_mode_fix || master_thread_unavailable (unit);
+  if (!(get_ttyp ()->ti.c_lflag & ISIG))
+    need_processed_input = false;
+  if (need_processed_input == con.is_processed_input)
+    {
+      ReleaseMutex (cons_mode_mutex);
+      return;
+    }
+  WaitForSingleObject (input_mutex, mutex_timeout);
+  acquire_attach_mutex (mutex_timeout);
+  DWORD resume_pid = attach_console (con.owner);
+  DWORD flags;
+  GetConsoleMode (get_handle (), &flags);
+  if (need_processed_input)
+    flags |= ENABLE_PROCESSED_INPUT;
+  else
+    flags &= ~ENABLE_PROCESSED_INPUT;
+  if (need_processed_input)
+    con.is_processed_input = true;
+  SetConsoleMode (get_handle (), flags);
+  if (!need_processed_input)
+    con.is_processed_input = false;
+  detach_console (resume_pid, con.owner);
+  release_attach_mutex ();
+  ReleaseMutex (input_mutex);
+  ReleaseMutex (cons_mode_mutex);
+}
+
 /* The function set_{in,out}put_mode() should be static so that they
    can be called even after the fhandler_console instance is deleted. */
 void
@@ -817,6 +937,7 @@ fhandler_console::set_input_mode (tty::cons_mode m, const termios *t,
 {
   const _minor_t unit = p->unit;
   DWORD oflags;
+  bool need_processed_input = false;
   WaitForSingleObject (p->input_mutex, mutex_timeout);
   acquire_attach_mutex (mutex_timeout);
   DWORD resume_pid = attach_console (con.owner);
@@ -831,7 +952,10 @@ fhandler_console::set_input_mode (tty::cons_mode m, const termios *t,
       break;
     case tty::cygwin:
       flags |= ENABLE_WINDOW_INPUT;
-      if (con.master_thread_suspended || con.disable_master_thread)
+      need_processed_input =
+	con.master_thread_suspended || con.disable_master_thread
+	|| con.need_win32_input_mode_fix || master_thread_unavailable (unit);
+      if (need_processed_input && (t->c_lflag & ISIG))
 	flags |= ENABLE_PROCESSED_INPUT;
       if (wincap.has_con_24bit_colors () && !con_is_legacy)
 	flags |= ENABLE_VIRTUAL_TERMINAL_INPUT;
@@ -852,7 +976,11 @@ fhandler_console::set_input_mode (tty::cons_mode m, const termios *t,
       break;
     }
   con.curr_input_mode = m;
+  if (flags & ENABLE_PROCESSED_INPUT)
+    con.is_processed_input = true;
   SetConsoleMode (p->input_handle, flags);
+  if (!(flags & ENABLE_PROCESSED_INPUT))
+    con.is_processed_input = false;
   if (!(oflags & ENABLE_VIRTUAL_TERMINAL_INPUT)
       && (flags & ENABLE_VIRTUAL_TERMINAL_INPUT)
       && con.cursor_key_app_mode)
@@ -909,16 +1037,92 @@ fhandler_console::setup_for_non_cygwin_app ()
      console mode. */
   if (get_ttyp ()->getpgid () == myself->pgid)
     {
+      WaitForSingleObject (cons_mode_mutex, mutex_timeout);
+      set_disable_master_thread (true, this);
       set_input_mode (tty::native, &tc ()->ti, get_handle_set ());
       set_output_mode (tty::native, &tc ()->ti, get_handle_set ());
-      set_disable_master_thread (true, this);
+      ReleaseMutex (cons_mode_mutex);
     }
+}
+
+/* Return values
+   0: not exist
+   1: exist
+  -1: error */
+int
+fhandler_console::active_non_cygwin_apps_exist (pid_t pgid)
+{
+  tmp_pathbuf tp;
+  DWORD *list = (DWORD *) tp.c_get ();
+  const DWORD buf_size = NT_MAX_PATH / sizeof (DWORD);
+
+  DWORD buf_size1 = 1;
+  DWORD num;
+  /* The buffer of too large size does not seem to be expected by new condrv.
+     https://github.com/microsoft/terminal/issues/18264#issuecomment-2515448548
+     Use the minimum buffer size in the loop. */
+  while ((num = GetConsoleProcessList (list, buf_size1)) > buf_size1)
+    {
+      if (num > buf_size)
+	return -1;
+      buf_size1 = num;
+    }
+  if (num == 0)
+    return -1;
+
+  /* Last one is the oldest. */
+  /* https://github.com/microsoft/terminal/issues/95 */
+  /* Assuming that newer processes are more likely to be non-cygwin. */
+  for (DWORD i = 0; i < num; i++)
+    {
+      DWORD my_pid = myself->exec_dwProcessId ? : myself->dwProcessId;
+      if (list[i] == my_pid)
+	continue;
+      pid_t pid = cygwin_pid (list[i]);
+      if (pid == 0)
+	continue;
+      pinfo p (pid);
+      if (!!p && p->pgid == pgid && ISSTATE (p, PID_NOTCYGWIN))
+	return 1;
+    }
+  return 0;
 }
 
 void
 fhandler_console::cleanup_for_non_cygwin_app (handle_set_t *p)
 {
   const _minor_t unit = p->unit;
+  pid_t pgid = shared_console_info[unit] ?
+    shared_console_info[unit]->tty_min_state.getpgid () : 0;
+
+  WaitForSingleObject (p->cons_mode_mutex, mutex_timeout);
+  tty::cons_mode conmode = cons_mode_on_close (p);
+  if (con.curr_input_mode == conmode && con.curr_output_mode == conmode
+      && con.disable_master_thread == (con.owner == GetCurrentProcessId ()))
+    {
+      ReleaseMutex (p->cons_mode_mutex);
+      return;
+    }
+  switch (active_non_cygwin_apps_exist (pgid))
+    {
+    case -1: /* Error */
+      /* In case of an error, do not perform the cleanup, since the
+	 cygwin app has a chnce to restore console mode in bg_check()
+	 called from read()/write(). So give a priority to non-cygwin
+	 apps here that may exist. */
+      system_printf ("Checking for existence of non-cygwin app failed.");
+      if (con.owner == GetCurrentProcessId ())
+	/* This process is supposed to be the last non-cygwin process */
+	break;
+      fallthrough;
+    case 1: /* Exist */
+      ReleaseMutex (p->cons_mode_mutex);
+      return;
+    case 0: /* Not exist */
+    default:
+      break;
+    }
+
   termios dummy = {0, };
   termios *ti = shared_console_info[unit] ?
     &(shared_console_info[unit]->tty_min_state.ti) : &dummy;
@@ -926,11 +1130,11 @@ fhandler_console::cleanup_for_non_cygwin_app (handle_set_t *p)
   set_disable_master_thread (con.owner == GetCurrentProcessId ());
   /* conmode can be tty::restore when non-cygwin app is
      exec'ed from login shell. */
-  tty::cons_mode conmode = cons_mode_on_close (p);
   if (con.curr_output_mode != conmode)
     set_output_mode (conmode, ti, p);
   if (con.curr_input_mode != conmode)
     set_input_mode (conmode, ti, p);
+  ReleaseMutex (p->cons_mode_mutex);
 }
 
 /* Return the tty structure associated with a given tty number.  If the
@@ -986,6 +1190,10 @@ fhandler_console::setup_io_mutex (void)
     }
   if (res == WAIT_OBJECT_0)
     release_output_mutex ();
+
+  shared_name (buf, "cygcons.cons_mode.mutex", get_minor ());
+  if (!cons_mode_mutex)
+    cons_mode_mutex = CreateMutex (&sec_none, FALSE, buf);
 
   extern HANDLE attach_mutex;
   if (!attach_mutex)
@@ -1114,13 +1322,13 @@ fhandler_console::mouse_aware (MOUSE_EVENT_RECORD& mouse_event)
 		 || con.use_mouse >= 3));
 }
 
-
 bg_check_types
 fhandler_console::bg_check (int sig, bool dontsignal)
 {
   /* Setting-up console mode for cygwin app. This is necessary if the
      cygwin app and other non-cygwin apps are started simultaneously
      in the same process group. */
+  WaitForSingleObject (cons_mode_mutex, mutex_timeout);
   if (sig == SIGTTIN && con.curr_input_mode != tty::cygwin)
     {
       set_disable_master_thread (false, this);
@@ -1128,6 +1336,7 @@ fhandler_console::bg_check (int sig, bool dontsignal)
     }
   if (sig == SIGTTOU && con.curr_output_mode != tty::cygwin)
     set_output_mode (tty::cygwin, &tc ()->ti, get_handle_set ());
+  ReleaseMutex (cons_mode_mutex);
 
   return fhandler_termios::bg_check (sig, dontsignal);
 }
@@ -1156,7 +1365,7 @@ fhandler_console::read (void *pv, size_t& buflen)
       (get_ttyp ()->ti.c_cc[VTIME]*100 ? : INFINITE)));
 
 read_more:
-  while (!input_ready && !get_cons_readahead_valid ())
+  while (!::input_ready && !get_cons_readahead_valid ())
     {
       int bgres;
       if ((bgres = bg_check (SIGTTIN)) <= bg_eof)
@@ -1180,6 +1389,7 @@ wait_retry:
 	case WAIT_TIMEOUT:
 	  if (copied_chars)
 	    {
+	      fix_input_mode_if_necessary (); /* for win32_input_mode */
 	      buflen = copied_chars;
 	      return;
 	    }
@@ -1198,6 +1408,7 @@ wait_retry:
 	      if (res)
 		goto wait_retry;
 	    }
+	  __seterrno ();
 	  goto err;
 	}
 
@@ -1205,26 +1416,48 @@ wait_retry:
 
       int ret;
       acquire_input_mutex (mutex_timeout);
-      ret = process_input_message ();
+      ret = process_input_message (buflen - copied_chars);
       switch (ret)
 	{
 	case input_error:
 	  release_input_mutex ();
+	  /* errno is already set in process_input_message() */
 	  goto err;
 	case input_processing:
 	  release_input_mutex ();
+	  fix_input_mode_if_necessary (); /* for win32_input_mode */
 	  continue;
 	case input_ok: /* input ready */
 	  break;
 	case input_signalled: /* signalled */
 	case input_winch:
 	  release_input_mutex ();
+	  fix_input_mode_if_necessary (); /* for win32_input_mode */
 	  if (global_sigs[get_ttyp ()->last_sig].sa_flags & SA_RESTART)
 	    continue;
 	  goto sig_exit;
+	case input_empty:
+	  /* Reaches here when the input buffer is empty even though
+	     the input handle is signalled. */
+	  release_input_mutex ();
+	  if (is_nonblocking ())
+	    {
+	      if (copied_chars)
+		{
+		  fix_input_mode_if_necessary (); /* for win32_input_mode */
+		  buflen = copied_chars;
+		  return;
+		}
+	      set_sig_errno (EAGAIN);
+	      buflen = (size_t) -1;
+	      return;
+	    }
+	  cygwait (40);
+	  continue;
 	default:
 	  /* Should not come here */
 	  release_input_mutex ();
+	  __seterrno ();
 	  goto err;
 	}
     }
@@ -1237,8 +1470,10 @@ wait_retry:
     get_readahead_into_buffer (buf + copied_chars, buflen - copied_chars);
 
   if (!con_ra.ralen)
-    input_ready = false;
+    ::input_ready = false;
   release_input_mutex ();
+
+  fix_input_mode_if_necessary (); /* for win32_input_mode */
 
   if (buflen > copied_chars && !(get_ttyp ()->ti.c_lflag & ICANON)
       && copied_chars < get_ttyp ()->ti.c_cc[VMIN])
@@ -1250,7 +1485,6 @@ wait_retry:
   return;
 
 err:
-  __seterrno ();
   buflen = (size_t) -1;
   return;
 
@@ -1260,7 +1494,7 @@ sig_exit:
 }
 
 fhandler_console::input_states
-fhandler_console::process_input_message (void)
+fhandler_console::process_input_message (size_t len)
 {
   char tmp[60];
 
@@ -1277,13 +1511,25 @@ fhandler_console::process_input_message (void)
   DWORD resume_pid = attach_console (con.owner);
   BOOL r =
     PeekConsoleInputW (get_handle (), input_rec, INREC_SIZE, &total_read);
+  DWORD error = GetLastError ();
   detach_console (resume_pid, con.owner);
   release_attach_mutex ();
   if (!r)
     {
+      __seterrno_from_win_error (error);
       termios_printf ("PeekConsoleInput failed, %E");
       return input_error;
     }
+
+  /* len == 0 if called from select.cc:peek_console() */
+  /* This code is reached only when being passed the input_ready check,
+     however, the check was done outside input_mutex. Therefore, another
+     thread may set input_ready after the check. Check it again here. */
+  if (::input_ready && (len == 0 || (get_ttyp ()->ti.c_lflag & ICANON)))
+    return input_ok;
+
+  if (total_read == 0)
+    return input_empty;
 
   for (i = 0; i < total_read; i ++)
     {
@@ -1385,9 +1631,21 @@ fhandler_console::process_input_message (void)
 	    }
 	  else
 	    {
-	      WCHAR second = unicode_char >= 0xd800 && unicode_char <= 0xdbff
-		  && i + 1 < total_read ?
-		  input_rec[i + 1].Event.KeyEvent.uChar.UnicodeChar : 0;
+	      WCHAR second = 0;
+	      DWORD second_pos = i;
+	      if (unicode_char >= 0xd800 && unicode_char <= 0xdbff)
+		for (DWORD j = i + 1; j < total_read; j++)
+		  {
+		    /* Do not check bKeyDown. bKeyDown is 0 for surrogate
+		       pair in legacy console */
+		    if (input_rec[j].EventType == KEY_EVENT &&
+			input_rec[j].Event.KeyEvent.uChar.UnicodeChar)
+		      {
+			second = input_rec[j].Event.KeyEvent.uChar.UnicodeChar;
+			second_pos = j;
+			break;
+		      }
+		  }
 
 	      if (second < 0xdc00 || second > 0xdfff)
 		{
@@ -1398,7 +1656,7 @@ fhandler_console::process_input_message (void)
 		  /* handle surrogate pairs */
 		  WCHAR pair[2] = { unicode_char, second };
 		  nread = sys_wcstombs (tmp + 1, 59, pair, 2);
-		  i++;
+		  i = second_pos;
 		}
 
 	      /* Determine if the keystroke is modified by META.  The tricky
@@ -1637,6 +1895,7 @@ fhandler_console::process_input_message (void)
 	  continue;
 	}
 
+      num_input_events_processed = i + 1;
       if (toadd)
 	{
 	  ssize_t ret;
@@ -1648,31 +1907,52 @@ fhandler_console::process_input_message (void)
 	    }
 	  else if (res == line_edit_input_done)
 	    {
-	      input_ready = true;
+	      ::input_ready = true;
 	      stat = input_ok;
 	      if (ti->c_lflag & ICANON)
 		goto out;
 	    }
 	}
+      /* len == 0 if called from select.cc:peek_console() */
+      if (::input_ready && (len == 0 || con_ra.ralen >= len))
+	goto out;
     }
 out:
-  /* Discard processed recored. */
+  /* Discard processed record. */
   DWORD discard_len = min (total_read, i + 1);
   /* If input is signalled, do not discard input here because
-     tcflush() is already called from line_edit(). */
-  if (stat == input_signalled && !(ti->c_lflag & NOFLSH))
+     discard_key_events() is already called from line_edit(). */
+  if (stat == input_signalled)
     discard_len = 0;
   if (discard_len)
-    {
-      DWORD discarded;
-      acquire_attach_mutex (mutex_timeout);
-      DWORD resume_pid = attach_console (con.owner);
-      ReadConsoleInputW (get_handle (), input_rec, discard_len, &discarded);
-      detach_console (resume_pid, con.owner);
-      release_attach_mutex ();
-      con.num_processed -= min (con.num_processed, discarded);
-    }
+    discard_key_events (discard_len);
   return stat;
+}
+
+void
+fhandler_console::discard_key_events (size_t n)
+{
+  DWORD discarded = 0;
+  if (n == 0)
+    {
+      n = num_input_events_processed;
+      num_input_events_processed = 0;
+    }
+  INPUT_RECORD input_rec[INREC_SIZE];
+  DWORD n1 = min (INREC_SIZE, n);
+  acquire_attach_mutex (mutex_timeout);
+  DWORD resume_pid = attach_console (con.owner);
+  while (n)
+    {
+      if (!ReadConsoleInputW (get_handle (), input_rec, n1, &n1) || !n1)
+	break;
+      n -= n1;
+      discarded += n1;
+      n1 = min (INREC_SIZE, n);
+    }
+  detach_console (resume_pid, con.owner);
+  release_attach_mutex ();
+  con.num_processed -= min (con.num_processed, discarded);
 }
 
 bool
@@ -1902,22 +2182,8 @@ fhandler_console::open (int flags, mode_t)
   if (in_is_console)
     CloseHandle (h_in);
 
-  if (in_is_console && con.curr_input_mode != tty::cygwin)
-    {
-      prev_input_mode_backup = con.prev_input_mode;
-      GetConsoleMode (get_handle (), &con.prev_input_mode);
-      set_input_mode (tty::cygwin, &get_ttyp ()->ti, &handle_set);
-    }
-  if (out_is_console && con.curr_output_mode != tty::cygwin)
-    {
-      prev_output_mode_backup = con.prev_output_mode;
-      GetConsoleMode (get_output_handle (), &con.prev_output_mode);
-      set_output_mode (tty::cygwin, &get_ttyp ()->ti, &handle_set);
-    }
-
-  debug_printf ("opened conin$ %p, conout$ %p", get_handle (),
-		get_output_handle ());
-
+  /* Another process may hold cons_mode_mutex while waiting for the
+     master thread to acknowledge a state change. */
   if (GetCurrentProcessId () == con.owner)
     {
       if (GetModuleHandle ("ConEmuHk64.dll"))
@@ -1935,6 +2201,26 @@ fhandler_console::open (int flags, mode_t)
 	debug_printf ("Failed to create thread_sync_event %08x",
 		      GetLastError ());
     }
+
+  WaitForSingleObject (cons_mode_mutex, mutex_timeout);
+  /* close() restores both modes even when stdio is redirected. */
+  prev_input_mode_backup = con.prev_input_mode;
+  prev_output_mode_backup = con.prev_output_mode;
+  if (in_is_console && con.curr_input_mode != tty::cygwin)
+    {
+      GetConsoleMode (get_handle (), &con.prev_input_mode);
+      set_input_mode (tty::cygwin, &get_ttyp ()->ti, &handle_set);
+    }
+  if (out_is_console && con.curr_output_mode != tty::cygwin)
+    {
+      GetConsoleMode (get_output_handle (), &con.prev_output_mode);
+      set_output_mode (tty::cygwin, &get_ttyp ()->ti, &handle_set);
+    }
+  ReleaseMutex (cons_mode_mutex);
+
+  debug_printf ("opened conin$ %p, conout$ %p", get_handle (),
+		get_output_handle ());
+
   return 1;
 }
 
@@ -1951,8 +2237,9 @@ fhandler_console::setup_pcon_hand_over ()
 	if (get_console_process_id (owner, true, false, false, false))
 	  {
 	    inside_pcon = true;
-	    atexit (fhandler_console::pcon_hand_over_proc);
 	    parent_pty = i;
+	    parent_pty_input_mutex =
+	      cygwin_shared->tty[i]->open_input_mutex (MAXIMUM_ALLOWED);
 	    break;
 	  }
       }
@@ -1968,8 +2255,6 @@ fhandler_console::pcon_hand_over_proc (void)
   char buf[MAX_PATH];
   shared_name (buf, PIPE_SW_MUTEX, parent_pty);
   HANDLE mtx = OpenMutex (MAXIMUM_ALLOWED, FALSE, buf);
-  WaitForSingleObject (mtx, INFINITE);
-  ReleaseMutex (mtx);
   DWORD res = WaitForSingleObject (mtx, INFINITE);
   if (res == WAIT_OBJECT_0 || res == WAIT_ABANDONED)
     {
@@ -1980,8 +2265,8 @@ fhandler_console::pcon_hand_over_proc (void)
     }
   else
     system_printf("Acquiring pcon_ho_mutex failed.");
-  /* Do not release the mutex.
-     Hold onto the mutex until this process completes. */
+  ReleaseMutex (mtx);
+  ForceCloseHandle (parent_pty_input_mutex);
 }
 
 bool
@@ -1998,6 +2283,7 @@ fhandler_console::open_setup (int flags)
       handle_set.output_handle = get_output_handle ();
       handle_set.input_mutex = input_mutex;
       handle_set.output_mutex = output_mutex;
+      handle_set.cons_mode_mutex = cons_mode_mutex;
       handle_set.unit = unit;
     }
   return fhandler_base::open_setup (flags);
@@ -2007,6 +2293,7 @@ void
 fhandler_console::post_open_setup (int fd)
 {
   /* Setting-up console mode for cygwin app started from non-cygwin app. */
+  WaitForSingleObject (cons_mode_mutex, mutex_timeout);
   if (fd == 0)
     {
       set_disable_master_thread (false, this);
@@ -2014,6 +2301,7 @@ fhandler_console::post_open_setup (int fd)
     }
   else if (fd == 1 || fd == 2)
     set_output_mode (tty::cygwin, &get_ttyp ()->ti, &handle_set);
+  ReleaseMutex (cons_mode_mutex);
 
   fhandler_base::post_open_setup (fd);
 }
@@ -2023,17 +2311,19 @@ fhandler_console::close (int flag)
 {
   debug_printf ("closing: %p, %p", get_handle (), get_output_handle ());
 
-  acquire_output_mutex (mutex_timeout);
-
   if (shared_console_info[unit] && (dev_t) myself->ctty == get_device ()
       && cons_mode_on_close (&handle_set) == tty::restore)
     {
+      WaitForSingleObject (cons_mode_mutex, mutex_timeout);
+      set_disable_master_thread (true, this);
       if (con.curr_output_mode != tty::restore)
 	set_output_mode (tty::restore, &get_ttyp ()->ti, &handle_set);
       if (con.curr_input_mode != tty::restore)
 	set_input_mode (tty::restore, &get_ttyp ()->ti, &handle_set);
-      set_disable_master_thread (true, this);
+      ReleaseMutex (cons_mode_mutex);
     }
+
+  acquire_output_mutex (mutex_timeout);
 
   if (shared_console_info[unit] && con.owner == GetCurrentProcessId ())
     {
@@ -2061,6 +2351,7 @@ fhandler_console::close (int flag)
   if (con_ra.rabuf)
     free (con_ra.rabuf);
   memset (&con_ra, 0, sizeof (con_ra));
+  ::input_ready = false;
 
   if (!have_execed && !invisible_console
       && (!CTTY_IS_VALID (myself->ctty)
@@ -2089,6 +2380,10 @@ fhandler_console::close (int flag)
   input_mutex = NULL;
   CloseHandle (output_mutex);
   output_mutex = NULL;
+  CloseHandle (cons_mode_mutex);
+  cons_mode_mutex = NULL;
+
+  pcon_hand_over_proc ();
 
   WaitForSingleObject (shared_info_mutex, INFINITE);
   if (--shared_info_state[unit] == 0 && shared_console_info[unit])
@@ -2136,8 +2431,8 @@ fhandler_console::ioctl (unsigned int cmd, void *arg)
 	release_output_mutex ();
 	return 0;
       case TIOCSWINSZ:
-	bg_check (SIGTTOU);
 	release_output_mutex ();
+	bg_check (SIGTTOU);
 	return 0;
       case KDGKBMETA:
 	*(int *) arg = (con.metabit) ? K_METABIT : K_ESCPREFIX;
@@ -2225,8 +2520,9 @@ fhandler_console::ioctl (unsigned int cmd, void *arg)
 	release_output_mutex ();
 	return res;
       case TCFLSH:
-	res = this->tcflush ((int)(intptr_t) arg);
 	release_output_mutex ();
+	/* tcflush() does not need output_mutex */
+	res = this->tcflush ((int)(intptr_t) arg);
 	return res;
     }
 
@@ -2241,6 +2537,9 @@ fhandler_console::tcflush (int queue)
   if (queue == TCIFLUSH
       || queue == TCIOFLUSH)
     {
+      /* tcflush() may be called inside the input_mutex,
+	 however, mutex of Win32 can be acquired recursively. */
+      acquire_input_mutex (mutex_timeout);
       acquire_attach_mutex (mutex_timeout);
       DWORD resume_pid = attach_console (con.owner);
       BOOL r = FlushConsoleInputBuffer (get_handle ());
@@ -2252,6 +2551,10 @@ fhandler_console::tcflush (int queue)
 	  res = -1;
 	}
       con.num_processed = 0;
+      eat_readahead (-1);
+      ::input_ready = false;
+      con.cons_rapoi = NULL;
+      release_input_mutex ();
     }
   return res;
 }
@@ -2260,10 +2563,12 @@ int
 fhandler_console::tcsetattr (int a, struct termios const *t)
 {
   get_ttyp ()->ti = *t;
+  WaitForSingleObject (cons_mode_mutex, mutex_timeout);
   if (con.curr_input_mode == tty::cygwin)
     set_input_mode (tty::cygwin, t, &handle_set);
   if (con.curr_output_mode == tty::cygwin)
     set_output_mode (tty::cygwin, t, &handle_set);
+  ReleaseMutex (cons_mode_mutex);
   return 0;
 }
 
@@ -2276,8 +2581,9 @@ fhandler_console::tcgetattr (struct termios *t)
 }
 
 fhandler_console::fhandler_console (fh_devices devunit) :
-  fhandler_termios (), input_ready (false), thread_sync_event (NULL),
-  input_mutex (NULL), output_mutex (NULL), unit (MAX_CONS_DEV)
+  fhandler_termios (), thread_sync_event (NULL),
+  input_mutex (NULL), output_mutex (NULL), unit (MAX_CONS_DEV),
+  num_input_events_processed (0)
 {
   dev_referred_via = (dev_t) devunit;
   if (devunit > 0)
@@ -3029,12 +3335,7 @@ fhandler_console::char_command (char c)
 		  if (con.args[i] == 1) /* DECCKM */
 		    con.cursor_key_app_mode = (c == 'h');
 		  if (con.args[i] == 9001) /* win32-input-mode (https://github.com/microsoft/terminal/blob/main/doc/specs/%234999%20-%20Improved%20keyboard%20handling%20in%20Conpty.md) */
-		    {
-		      set_disable_master_thread (c == 'h', this);
-		      if (con.curr_input_mode == tty::cygwin)
-			set_input_mode (tty::cygwin,
-					&tc ()->ti, get_handle_set ());
-		    }
+		    con.need_win32_input_mode_fix = (c == 'h');
 		}
 	      /* Call fix_tab_position() if screen has been alternated. */
 	      if (need_fix_tab_position)
@@ -3883,6 +4184,18 @@ fhandler_console::write (const void *vsrc, size_t len)
 
   push_process_state process_state (PID_TTYOU);
 
+  ssize_t ret = raw_write (vsrc, len);
+
+  fix_input_mode_if_necessary (); /* for win32_input_mode */
+
+  syscall_printf ("%ld = fhandler_console::write(...)", len);
+
+  return ret;
+}
+
+ssize_t
+fhandler_console::raw_write (const void *vsrc, size_t len)
+{
   acquire_output_mutex (mutex_timeout);
 
   /* Run and check for ansi sequences */
@@ -4216,18 +4529,13 @@ fhandler_console::write (const void *vsrc, size_t len)
     }
   release_output_mutex ();
 
-  syscall_printf ("%ld = fhandler_console::write(...)", len);
-
   return len;
 }
 
 void
 fhandler_console::doecho (const void *str, DWORD len)
 {
-  int stopped = get_ttyp ()->output_stopped;
-  get_ttyp ()->output_stopped = 0;
-  write (str, len);
-  get_ttyp ()->output_stopped = stopped;
+  raw_write (str, len);
 }
 
 static const struct {
@@ -4365,10 +4673,13 @@ fhandler_console::set_console_mode_to_native ()
 	fhandler_console *cons = (fhandler_console *) (fhandler_base *) cfd;
 	if (cons->get_device () == cons->tc ()->getntty ())
 	  {
-	    termios *cons_ti = &cons->tc ()->ti;
-	    set_input_mode (tty::native, cons_ti, cons->get_handle_set ());
-	    set_output_mode (tty::native, cons_ti, cons->get_handle_set ());
+	    const fhandler_console::handle_set_t *p = cons->get_handle_set ();
+	    WaitForSingleObject (p->cons_mode_mutex, mutex_timeout);
 	    set_disable_master_thread (true, cons);
+	    termios *cons_ti = &cons->tc ()->ti;
+	    set_input_mode (tty::native, cons_ti, p);
+	    set_output_mode (tty::native, cons_ti, p);
+	    ReleaseMutex (p->cons_mode_mutex);
 	    break;
 	  }
       }
@@ -4425,8 +4736,17 @@ ContinueDebugEvent_Hooked
 static FARPROC
 GetProcAddress_Hooked (HMODULE h, LPCSTR n)
 {
-  if (strcmp(n, "RequestTermConnector") == 0)
-    fhandler_console::set_disable_master_thread (true);
+  if (cygheap->ctty && strcmp (n, "RequestTermConnector") == 0)
+    {
+      char buf[MAX_PATH];
+      const _minor_t unit = cygheap->ctty->get_minor ();
+      shared_name (buf, "cygcons.cons_mode.mutex", unit);
+      HANDLE cons_mode_mutex = CreateMutex (&sec_none, FALSE, buf);
+      WaitForSingleObject (cons_mode_mutex, mutex_timeout);
+      fhandler_console::set_disable_master_thread (true);
+      ReleaseMutex (cons_mode_mutex);
+      CloseHandle (cons_mode_mutex);
+    }
   return GetProcAddress_Orig (h, n);
 }
 
@@ -4707,6 +5027,9 @@ fhandler_console::get_duplicated_handle_set (handle_set_t *p)
   DuplicateHandle (GetCurrentProcess (), output_mutex,
 		   GetCurrentProcess (), &p->output_mutex,
 		   0, FALSE, DUPLICATE_SAME_ACCESS);
+  DuplicateHandle (GetCurrentProcess (), cons_mode_mutex,
+		   GetCurrentProcess (), &p->cons_mode_mutex,
+		   0, FALSE, DUPLICATE_SAME_ACCESS);
   p->unit = unit;
 }
 
@@ -4723,12 +5046,44 @@ fhandler_console::close_handle_set (handle_set_t *p)
   p->input_mutex = NULL;
   CloseHandle (p->output_mutex);
   p->output_mutex = NULL;
+  CloseHandle (p->cons_mode_mutex);
+  p->cons_mode_mutex = NULL;
 }
 
 bool
 fhandler_console::need_console_handler ()
 {
-  return con.disable_master_thread || con.master_thread_suspended;
+  return con.is_processed_input;
+}
+
+bool
+fhandler_console::master_thread_unavailable (_minor_t unit)
+{
+  DWORD owner = con.owner;
+  if (owner == (DWORD) -1) /* About to exit, however still alive */
+    return false;
+  if (owner == 0)
+    return true;
+  bool exited = false;
+  DWORD error = ERROR_SUCCESS;
+  HANDLE process = OpenProcess (SYNCHRONIZE, FALSE, owner);
+  if (process)
+    {
+      DWORD res = WaitForSingleObject (process, 0);
+      if (res == WAIT_FAILED)
+	error = GetLastError ();
+      exited = (res == WAIT_OBJECT_0);
+      CloseHandle (process);
+    }
+  else
+    {
+      error = GetLastError ();
+      exited = (error == ERROR_INVALID_PARAMETER);
+    }
+  if (error && !exited)
+    system_printf ("Cannot query console owner %u, error %u", owner, error);
+
+  return (exited || error) && con.owner == owner;
 }
 
 void
@@ -4745,6 +5100,12 @@ fhandler_console::set_disable_master_thread (bool x, fhandler_console *cons)
   cons->acquire_input_mutex (mutex_timeout);
   con.disable_master_thread = x;
   cons->release_input_mutex ();
+  while (con.master_thread_suspended != x)
+    { /* Wait for the responce from the cons_master_thread. */
+      if (master_thread_unavailable (unit))
+	return; /* Abort */
+      Sleep (1);
+    }
 }
 
 int
@@ -4798,4 +5159,10 @@ int
 fhandler_console::tcdrain ()
 {
   return 0;
+}
+
+bool
+fhandler_console::input_ready ()
+{
+  return ::input_ready;
 }

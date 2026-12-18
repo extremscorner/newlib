@@ -1,6 +1,7 @@
 #include "newlib.h"
 #include "arm.h"
 #include "swi.h"
+#include "arm-acle-compat.h"
 
 /* ANSI concatenation macros.  */
 #define CONCAT(a, b) CONCAT2(a, b)
@@ -250,12 +251,8 @@
 	FUNC_START	_start
 	FN_EH_START
 
-	/* __ARM_ARCH_PROFILE is defined from GCC 4.8 onwards, however __ARM_ARCH_7A
-	has been defined since 4.2 onwards, which is when v7-a support was added
-	and hence 'A' profile support was added in the compiler.  Allow for this
-	file to be built with older compilers.  We only call this for A profile
-	cores.  */
-#if defined (__ARM_ARCH_7A__) || (__ARM_ARCH_PROFILE == 'A')
+	/* We only call this for A and M profile cores.  */
+#if (__ARM_ARCH_PROFILE == 'A') || (__ARM_ARCH_PROFILE == 'M')
 /*  The init hook does not use the stack and is called before the stack has been set up.  */
 #ifdef ARM_RDI_MONITOR
 	bl	_rdimon_hw_init_hook
@@ -388,6 +385,15 @@ __change_mode:
 #endif
 	
 	bl	FUNCTION (memset)
+
+#ifdef __THREAD_LOCAL_STORAGE
+    /* Initialize TLS in local-exec mode.  */
+	ldr	a1, .LCtls_base	/* First arg: TLS block.  */
+	bl	FUNCTION (_init_tls)
+	ldr	a1, .LCtls_base	/* First arg: TLS block.  */
+	bl	FUNCTION (_set_tls)
+#endif
+
 #if !defined (ARM_RDP_MONITOR) && !defined (ARM_RDI_MONITOR)
 /* Changes by toralf: Taken from libgloss/m68k/crt0.S
    initialize target specific stuff. Only execute these
@@ -607,6 +613,10 @@ change_back:
 	.word	__bss_start__
 .LC2:
 	.word	__bss_end__
+#ifdef __THREAD_LOCAL_STORAGE
+.LCtls_base:
+	.word	__tls_base
+#endif
 #ifdef __USES_INITFINI__
 #ifdef _LITE_EXIT
 .Latexit:

@@ -187,6 +187,14 @@ AC_ARG_ENABLE(newlib-reent-thread-local,
   esac
  fi], [newlib_reent_thread_local=no])dnl
 
+AC_ARG_ENABLE(newlib-thread-local-storage,
+[  --enable-newlib-thread-local-storage enable the TLS runtime API],
+[case "${enableval}" in
+  yes) newlib_thread_local_storage=yes ;;
+  no)  newlib_thread_local_storage=no ;;
+  *)   AC_MSG_ERROR(bad value ${enableval} for newlib-thread-local-storage option) ;;
+ esac], [newlib_thread_local_storage=no])dnl
+
 dnl Support --enable-newlib-global-stdio-streams
 dnl This is no longer optional.  It is enabled in all Newlib configurations.
 AC_ARG_ENABLE(newlib-global-stdio-streams,
@@ -478,6 +486,11 @@ if test "${newlib_reent_thread_local}" = "yes"; then
   AC_DEFINE(_WANT_REENT_THREAD_LOCAL, 1, [Define to enable thread-local storage objects as a replacment for struct _reent members.])
 fi
 
+if test "${newlib_thread_local_storage}" = "yes"; then
+  AC_DEFINE(__THREAD_LOCAL_STORAGE, 1, [Define to enable the TLS runtime API.])
+  AC_DEFINE(__THREAD_LOCAL_STORAGE_API, 1, [Define to enable the TLS runtime API.])
+fi
+
 _mb_len_max=1
 if test "${newlib_mb}" = "yes"; then
   AC_DEFINE(_MB_CAPABLE, 1, [Multibyte supported.])
@@ -555,7 +568,7 @@ if test "x${newlib_hw_misaligned_access}" = "x"; then
   AC_CACHE_CHECK([if $CC has enabled misaligned hardware access],
               [newlib_cv_hw_misaligned_access], [dnl
   cat > conftest.c <<EOF
-#if __riscv_misaligned_fast || __riscv_misaligned_slow
+#if __riscv_misaligned_fast
 void misalign_access_supported(void) {}
 #else
 #error "misaligned access is not supported"
